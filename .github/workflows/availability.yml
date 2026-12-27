@@ -1,0 +1,100 @@
+name: IUHE external availability
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: iuhe-availability
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    if: github.repository == 'Hellc-LzL/iuhe-uptime' && github.event.repository.visibility == 'public' && github.event.repository.private == false && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Check public endpoints
+        shell: python
+        run: |
+          import concurrent.futures
+          import http.client
+          import json
+          import os
+          import socket
+          import ssl
+          import sys
+          import time
+
+          TARGETS = {
+              "API": ("api.iuhe.world", "/api/health/"),
+              "Home": ("iuhe.world", "/"),
+              "Static TLS": ("static.iuhe.world", None),
+          }
+
+
+          def probe(label):
+              host, path = TARGETS[label]
+              conn = http.client.HTTPSConnection(host, timeout=8, context=ssl.create_default_context())
+              try:
+                  conn.connect()
+                  deadline = ssl.cert_time_to_seconds(conn.sock.getpeercert()["notAfter"])
+                  if deadline - time.time() < 14 * 86400:
+                      return "certificate expires within 14 days"
+                  if path is None:
+                      return "ok"
+                  conn.request("GET" if label == "API" else "HEAD", path,
+                               headers={"User-Agent": "IUHE-Availability/1.0", "Connection": "close"})
+                  response = conn.getresponse()
+                  if response.status != 200:
+                      return "HTTP " + str(response.status)
+                  if label == "Home":
+                      headers = ("Strict-Transport-Security", "Content-Security-Policy",
+                                 "X-Content-Type-Options")
+                      if not all(response.getheader(name) for name in headers):
+                          return "missing security headers"
+                  else:
+                      if response.getheader("Content-Type", "").split(";")[0].strip() != "application/json":
+                          return "unexpected content type"
+                      payload = response.read(4097)
+                      if len(payload) > 4096:
+                          return "oversized health response"
+                      body = json.loads(payload)
+                      if not isinstance(body, dict) or body.get("status") != "ok" or body.get("service") != "qncx":
+                          return "invalid health response"
+                  return "ok"
+              except ssl.SSLError:
+                  return "TLS error"
+              except socket.gaierror:
+                  return "DNS error"
+              except TimeoutError:
+                  return "timeout"
+              except (ValueError, KeyError):
+                  return "invalid response"
+              except (OSError, http.client.HTTPException):
+                  return "connection error"
+              finally:
+                  conn.close()
+
+
+          def main():
+              with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+                  results = dict(zip(TARGETS, pool.map(probe, TARGETS)))
+                  retry = [name for name, state in results.items() if state != "ok"]
+                  if retry:
+                      time.sleep(12)
+                      results.update(zip(retry, pool.map(probe, retry)))
+              lines = ["### IUHE external checks", "", "| Check | Result | Attempts |", "|---|---|---|"]
+              for name, state in results.items():
+                  print(("::error::" if state != "ok" else "") + name + " - " + state)
+                  lines.append(f"| {name} | {state} | {2 if name in retry else 1} |")
+              if os.getenv("GITHUB_STEP_SUMMARY"):
+                  with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
+                      print("\n".join(lines), file=out)
+              return int(any(state != "ok" for state in results.values()))
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
